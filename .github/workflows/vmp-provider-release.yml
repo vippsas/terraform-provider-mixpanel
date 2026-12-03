@@ -1,0 +1,68 @@
+name: Publish VMP provider
+
+on:
+  push:
+    tags:
+      - 'mixpanel-fork-*'
+
+permissions: {}
+
+jobs:
+  publish:
+    if: github.repository == 'vippsas/terraform-provider-mixpanel'
+    runs-on: ubuntu-latest
+    permissions:
+      attestations: write
+      contents: write
+      id-token: write
+
+    steps:
+      - name: Check out release tag
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+
+      - name: Test and package provider
+        shell: bash
+        env:
+          CGO_ENABLED: '0'
+          GOOS: linux
+          GOARCH: amd64
+        run: |
+          set -euo pipefail
+          if [[ ! "${GITHUB_REF_NAME}" =~ ^mixpanel-fork-([0-9]+\.[0-9]+\.[0-9]+-vmp\.[0-9]+)$ ]]; then
+            echo "::error::Expected a release tag in the form mixpanel-fork-0.1.0-vmp.3."
+            exit 1
+          fi
+          version="${BASH_REMATCH[1]}"
+          binary="terraform-provider-mixpanel_v${version}"
+          package="terraform-provider-mixpanel_${version}_linux_amd64.zip"
+
+          go test -mod=readonly ./internal/provider
+          mkdir -p dist
+          go build -mod=readonly -trimpath -ldflags="-s -w -X main.version=${version}" -o "dist/${binary}" .
+          (
+            cd dist
+            zip -X "${package}" "${binary}"
+            sha256sum "${package}" > SHA256SUMS
+          )
+
+      - name: Attest release ZIP
+        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        with:
+          subject-path: dist/*.zip
+
+      - name: Publish prerelease
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" \
+            --verify-tag --prerelease --title "Mixpanel provider ${GITHUB_REF_NAME#mixpanel-fork-}" \
+            --notes "Linux x64 provider built from ${GITHUB_SHA}. Verify the archive with SHA256SUMS and the build attestation." \
+            dist/*.zip dist/SHA256SUMS
