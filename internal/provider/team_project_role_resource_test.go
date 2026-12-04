@@ -1,17 +1,21 @@
 package provider
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-testing/helper/resource"
 	"github.com/hashicorp/terraform-plugin-testing/plancheck"
+	"github.com/mixpanel/terraform-provider-mixpanel/internal/client"
 )
 
 func TestAccTeamProjectRole_createUpdateAndGrantOnlyRevoke(t *testing.T) {
@@ -155,13 +159,11 @@ func TestAccTeamProjectRole_customRoleUpdateImportDelete(t *testing.T) {
 	}
 }
 
-func TestAccTeamProjectRole_customRoleNameMustResolveExactly(t *testing.T) {
+func TestTeamProjectRole_CustomRoleNameMustResolveExactly(t *testing.T) {
 	var posts atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/organizations/1/teams":
-			fmt.Fprint(w, `{"status":"ok","results":[{"id":20,"name":"team","orgRole":"member","projects":[],"projectsWithSensitiveAccess":[]}]}`)
 		case r.Method == http.MethodGet && r.URL.Path == "/api/app/projects/30/custom-roles":
 			fmt.Fprint(w, `{"status":"ok","results":[{"name":"UAT Insights Reader","role_id":"custom-role-1"}]}`)
 		case r.Method == http.MethodPost:
@@ -173,15 +175,16 @@ func TestAccTeamProjectRole_customRoleNameMustResolveExactly(t *testing.T) {
 		}
 	}))
 	defer srv.Close()
-	resource.Test(t, resource.TestCase{ProtoV6ProviderFactories: testProtoV6, Steps: []resource.TestStep{{
-		Config: providerConfig(srv.URL, `resource "mixpanel_team_project_role" "grant" {
- organization_id = 1
- team_id = 20
- project_id = 30
- role = "UAT Insights Readers"
-}`),
-		ExpectError: regexp.MustCompile(`neither a supported built-in role nor an existing custom role`),
-	}}})
+	provider := TeamProjectRoleResource{client: client.New(client.Config{BaseURL: srv.URL})}
+	err := provider.setRole(context.Background(), teamProjectRoleModel{
+		OrganizationID: types.Int64Value(1),
+		TeamID:         types.Int64Value(20),
+		ProjectID:      types.Int64Value(30),
+		Role:           types.StringValue("UAT Insights Readers"),
+	})
+	if err == nil || !strings.Contains(err.Error(), "neither a supported built-in role nor an existing custom role") {
+		t.Fatalf("expected exact custom role validation to fail, got %v", err)
+	}
 	if posts.Load() != 0 {
 		t.Fatalf("expected zero writes, got %d", posts.Load())
 	}
