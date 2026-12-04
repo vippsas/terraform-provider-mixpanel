@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -65,15 +66,18 @@ func (r *TeamProjectRoleResource) Metadata(_ context.Context, req resource.Metad
 func (r *TeamProjectRoleResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	identity := []planmodifier.Int64{int64planmodifier.RequiresReplace()}
 	resp.Schema = schema.Schema{
-		Description: "Manages one standard project role for an existing Mixpanel team. Classified-data access and custom roles are outside this resource's scope.",
+		Description: "Manages one built-in or custom project role for an existing Mixpanel team. Custom roles are identified by their exact display name. Classified-data access remains outside this resource's scope.",
 		Attributes: map[string]schema.Attribute{
 			"id":              schema.StringAttribute{Computed: true, PlanModifiers: []planmodifier.String{stringplanmodifier.UseStateForUnknown()}},
 			"organization_id": schema.Int64Attribute{Required: true, PlanModifiers: identity},
 			"team_id":         schema.Int64Attribute{Required: true, PlanModifiers: identity},
 			"project_id":      schema.Int64Attribute{Required: true, PlanModifiers: identity},
 			"role": schema.StringAttribute{
-				Required:   true,
-				Validators: []validator.String{stringvalidator.OneOf(ordinaryTeamProjectRoles...)},
+				Required: true,
+				Validators: []validator.String{stringvalidator.RegexMatches(
+					regexp.MustCompile(`^\S(?:.*\S)?$`),
+					"must not be empty or have leading or trailing whitespace",
+				)},
 			},
 		},
 	}
@@ -199,6 +203,21 @@ func (m teamProjectRoleModel) compositeID() string {
 }
 
 func (r *TeamProjectRoleResource) readGrant(ctx context.Context, model teamProjectRoleModel) (role string, teamFound bool, err error) {
+	role, teamFound, err = r.readGrantSnapshot(ctx, model)
+	if err != nil || role == "" || slices.Contains(ordinaryTeamProjectRoles, role) {
+		return role, teamFound, err
+	}
+	_, found, err := lookupCustomRoleByName(ctx, r.client, strconv.FormatInt(model.ProjectID.ValueInt64(), 10), role)
+	if err != nil {
+		return "", teamFound, fmt.Errorf("validating observed custom project role: %w", err)
+	}
+	if !found {
+		return "", teamFound, fmt.Errorf("the existing project role is outside this resource's scope")
+	}
+	return role, teamFound, nil
+}
+
+func (r *TeamProjectRoleResource) readGrantSnapshot(ctx context.Context, model teamProjectRoleModel) (role string, teamFound bool, err error) {
 	teamID := model.TeamID.ValueInt64()
 	projectID := model.ProjectID.ValueInt64()
 	if teamID <= 0 || projectID <= 0 {
@@ -216,15 +235,24 @@ func (r *TeamProjectRoleResource) readGrant(ctx context.Context, model teamProje
 		return "", true, fmt.Errorf("the team has classified-data access on this project; leave the grant outside this resource")
 	}
 	role = team.ProjectRoles[projectID]
-	if role != "" && !slices.Contains(ordinaryTeamProjectRoles, role) {
-		return "", true, fmt.Errorf("the existing project role is outside this resource's scope")
-	}
 	return role, true, nil
 }
 
 func (r *TeamProjectRoleResource) setRole(ctx context.Context, model teamProjectRoleModel) error {
 	endpoint := fmt.Sprintf("/organizations/%d/add-projects-to-teams/", model.OrganizationID.ValueInt64())
 	role := model.Role.ValueString()
+	if role == "" || strings.TrimSpace(role) != role {
+		return fmt.Errorf("role must not be empty or have leading or trailing whitespace")
+	}
+	if !slices.Contains(ordinaryTeamProjectRoles, role) {
+		_, found, err := lookupCustomRoleByName(ctx, r.client, strconv.FormatInt(model.ProjectID.ValueInt64(), 10), role)
+		if err != nil {
+			return fmt.Errorf("validating custom project role: %w", err)
+		}
+		if !found {
+			return fmt.Errorf("role %q is neither a supported built-in role nor an existing custom role in project %d", role, model.ProjectID.ValueInt64())
+		}
+	}
 	body := teamProjectGrantRequest{Teams: []teamProjectGrantTeam{{
 		ID:       model.TeamID.ValueInt64(),
 		Projects: []teamProjectGrant{{ID: model.ProjectID.ValueInt64(), Role: role}},

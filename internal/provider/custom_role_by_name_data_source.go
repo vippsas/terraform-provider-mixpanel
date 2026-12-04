@@ -78,39 +78,13 @@ func (d *CustomRoleByNameDataSource) Read(ctx context.Context, req datasource.Re
 		return
 	}
 	projectID := d.client.ProjectID(strconv.FormatInt(cfg.ProjectID.ValueInt64(), 10))
-	path := strings.NewReplacer("{project_id}", projectID).Replace("/api/app/projects/{project_id}/custom-roles")
-	body, err := d.client.Do(ctx, "GET", path, nil)
+	roleID, found, err := lookupCustomRoleByName(ctx, d.client, projectID, cfg.Name.ValueString())
 	if err != nil {
-		resp.Diagnostics.AddError("Listing custom roles", safeCustomRoleReadError(err))
+		resp.Diagnostics.AddError("Looking up custom role", err.Error())
 		return
 	}
-	roles, err := decodeCustomRoleInventory(body)
-	if err != nil {
-		resp.Diagnostics.AddError("Decoding custom role list", err.Error())
-		return
-	}
-
-	var roleID string
-	matches := 0
-	for _, role := range roles {
-		name, ok := role["name"].(string)
-		if !ok || name != cfg.Name.ValueString() {
-			continue
-		}
-		id, ok := nestedID(role, "role_id")
-		if !ok || id == "" {
-			resp.Diagnostics.AddError("Decoding matching custom role", "the matching role has no role_id")
-			return
-		}
-		matches++
-		roleID = id
-	}
-	if matches == 0 {
+	if !found {
 		resp.Diagnostics.AddError("Custom role not found", fmt.Sprintf("no custom role named %q exists in project %s", cfg.Name.ValueString(), projectID))
-		return
-	}
-	if matches > 1 {
-		resp.Diagnostics.AddError("Custom role name is ambiguous", fmt.Sprintf("found %d custom roles named %q in project %s", matches, cfg.Name.ValueString(), projectID))
 		return
 	}
 
@@ -120,6 +94,32 @@ func (d *CustomRoleByNameDataSource) Read(ctx context.Context, req datasource.Re
 		RoleID:    types.StringValue(roleID),
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, &state)...)
+}
+
+func lookupCustomRoleByName(ctx context.Context, api *client.Client, projectID, name string) (string, bool, error) {
+	path := strings.NewReplacer("{project_id}", projectID).Replace("/api/app/projects/{project_id}/custom-roles")
+	body, err := api.Do(ctx, "GET", path, nil)
+	if err != nil {
+		return "", false, fmt.Errorf("listing custom roles failed: %s", safeCustomRoleReadError(err))
+	}
+	roles, err := decodeCustomRoleInventory(body)
+	if err != nil {
+		return "", false, err
+	}
+	var roleID string
+	matches := 0
+	for _, role := range roles {
+		if role["name"] != name {
+			continue
+		}
+		id, _ := nestedID(role, "role_id")
+		matches++
+		roleID = id
+	}
+	if matches > 1 {
+		return "", false, fmt.Errorf("found %d custom roles named %q in project %s", matches, name, projectID)
+	}
+	return roleID, matches == 1, nil
 }
 
 // decodeCustomRoleInventory accepts the same envelope and array list shape as
