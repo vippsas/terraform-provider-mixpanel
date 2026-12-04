@@ -51,6 +51,7 @@ func providerResources() []func() resource.Resource {
 		NewServiceAccountResource,
 		NewSparkSettingsResource,
 		NewTeamProjectRoleResource,
+		NewTeamDataViewResource,
 		NewTeamResource,
 		NewThemeResource,
 		NewTwofactorSettingsResource,
