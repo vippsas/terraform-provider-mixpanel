@@ -75,6 +75,7 @@ func providerDataSources() []func() datasource.DataSource {
 		NewCustomEventDataSource,
 		NewCustomPropertyDataSource,
 		NewCustomRoleDataSource,
+		NewCustomRoleByNameDataSource,
 		NewDashboardDataSource,
 		NewDatasetDataSource,
 		NewEmailDigestDataSource,
