@@ -51,6 +51,7 @@ func providerResources() []func() resource.Resource {
 		NewServiceAccountResource,
 		NewSparkSettingsResource,
 		NewTeamProjectRoleResource,
+		NewTeamDataViewResource,
 		NewTeamResource,
 		NewThemeResource,
 		NewTwofactorSettingsResource,
@@ -99,6 +100,7 @@ func providerDataSources() []func() datasource.DataSource {
 		NewTwofactorSettingsDataSource,
 		NewWarehouseSourceDataSource,
 		NewWorkspaceDataSource,
+		NewWorkspaceByNameDataSource,
 		// Plural "list" data sources (GREEN-12): bulk id + composite import-id discovery.
 		NewAgentFlowListDataSource,
 		NewAnnotationListDataSource,
