@@ -88,6 +88,7 @@ func providerDataSources() []func() datasource.DataSource {
 		NewOrgRequestAccessSettingsDataSource,
 		NewOrgSessionSettingsDataSource,
 		NewPlaylistDataSource,
+		NewProjectDataSource,
 		NewProjectOutgoingIntegrationDataSource,
 		NewPropertyDefinitionDataSource,
 		NewRollupProjectDataSource,
