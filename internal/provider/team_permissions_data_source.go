@@ -21,9 +21,10 @@ type TeamPermissionsDataSource struct {
 }
 
 type teamPermissionsDataModel struct {
-	OrganizationID types.Int64 `tfsdk:"organization_id"`
-	Teams          types.Map   `tfsdk:"teams"`
-	TeamIDs        types.Map   `tfsdk:"team_ids"`
+	OrganizationID  types.Int64 `tfsdk:"organization_id"`
+	ProjectScopeIDs types.Set   `tfsdk:"project_scope_ids"`
+	Teams           types.Map   `tfsdk:"teams"`
+	TeamIDs         types.Map   `tfsdk:"team_ids"`
 }
 
 type teamPermissionExpectation struct {
@@ -46,6 +47,10 @@ func (d *TeamPermissionsDataSource) Schema(_ context.Context, _ datasource.Schem
 		Description: "Verifies the declared permissions of existing Mixpanel teams without changing them.",
 		Attributes: map[string]schema.Attribute{
 			"organization_id": schema.Int64Attribute{Required: true, Description: "Mixpanel organization ID."},
+			"project_scope_ids": schema.SetAttribute{
+				Optional: true, ElementType: types.Int64Type,
+				Description: "Project IDs covered by permission comparisons. Omit for organization-wide comparisons.",
+			},
 			"teams": schema.MapNestedAttribute{
 				Required:    true,
 				Description: "Existing team lookup keyed by exact team name, with optional permission assertions.",
@@ -93,6 +98,21 @@ func (d *TeamPermissionsDataSource) Read(ctx context.Context, req datasource.Rea
 	}
 	var expected map[string]teamPermissionExpectation
 	resp.Diagnostics.Append(data.Teams.ElementsAs(ctx, &expected, false)...)
+	var scope map[int64]struct{}
+	if !data.ProjectScopeIDs.IsNull() {
+		var ids []int64
+		resp.Diagnostics.Append(data.ProjectScopeIDs.ElementsAs(ctx, &ids, false)...)
+		scope = make(map[int64]struct{}, len(ids))
+		for _, id := range ids {
+			if id <= 0 {
+				resp.Diagnostics.AddAttributeError(path.Root("project_scope_ids"), "Invalid project scope", "Each project ID must be positive.")
+			}
+			scope[id] = struct{}{}
+		}
+		if len(scope) == 0 {
+			resp.Diagnostics.AddAttributeError(path.Root("project_scope_ids"), "Empty project scope", "Specify at least one project ID, or omit the scope.")
+		}
+	}
 	if resp.Diagnostics.HasError() {
 		return
 	}
@@ -114,6 +134,8 @@ func (d *TeamPermissionsDataSource) Read(ctx context.Context, req datasource.Rea
 			continue
 		}
 		team := byName[name][0]
+		actualRoles := permissionsInProjectScope(team.ProjectRoles, scope)
+		actualClassified := permissionsInProjectScope(team.ClassifiedProjectIDs, scope)
 		if !want.OrganizationRole.IsNull() && want.OrganizationRole.ValueString() != team.OrganizationRole {
 			resp.Diagnostics.AddAttributeError(teamPath.AtName("organization_role"), "Mixpanel organization role drift", fmt.Sprintf("Expected role %q, found %q.", want.OrganizationRole.ValueString(), team.OrganizationRole))
 		}
@@ -132,13 +154,17 @@ func (d *TeamPermissionsDataSource) Read(ctx context.Context, req datasource.Rea
 					resp.Diagnostics.AddAttributeError(rolePath.AtMapKey(key), "Invalid expected project role", "Use a positive decimal project ID and a non-empty role label.")
 					continue
 				}
+				if !projectInScope(id, scope) {
+					resp.Diagnostics.AddAttributeError(rolePath.AtMapKey(key), "Expected role outside project scope", "Expected project roles must belong to the configured project scope.")
+					continue
+				}
 				roles[id] = role
-				if !exact && role != team.ProjectRoles[id] {
-					resp.Diagnostics.AddAttributeError(rolePath.AtMapKey(key), "Mixpanel protected project role drift", fmt.Sprintf("Expected role %q, found %q.", role, team.ProjectRoles[id]))
+				if !exact && role != actualRoles[id] {
+					resp.Diagnostics.AddAttributeError(rolePath.AtMapKey(key), "Mixpanel protected project role drift", fmt.Sprintf("Expected role %q, found %q.", role, actualRoles[id]))
 				}
 			}
-			if exact && !maps.Equal(roles, team.ProjectRoles) {
-				resp.Diagnostics.AddAttributeError(rolePath, "Mixpanel project role drift", fmt.Sprintf("Expected project roles %v, found %v.", roles, team.ProjectRoles))
+			if exact && !maps.Equal(roles, actualRoles) {
+				resp.Diagnostics.AddAttributeError(rolePath, "Mixpanel project role drift", fmt.Sprintf("Expected project roles %v, found %v.", roles, actualRoles))
 			}
 		}
 		checkRoles("project_roles", want.ProjectRoles, true)
@@ -154,10 +180,14 @@ func (d *TeamPermissionsDataSource) Read(ctx context.Context, req datasource.Rea
 				resp.Diagnostics.AddAttributeError(teamPath.AtName("classified_project_ids"), "Invalid classified project ID", "Every classified project ID must be positive.")
 				continue
 			}
+			if !projectInScope(id, scope) {
+				resp.Diagnostics.AddAttributeError(teamPath.AtName("classified_project_ids"), "Expected classified access outside project scope", "Expected classified access must belong to the configured project scope.")
+				continue
+			}
 			classified[id] = struct{}{}
 		}
-		if !want.ClassifiedProjectIDs.IsNull() && !maps.Equal(classified, team.ClassifiedProjectIDs) {
-			resp.Diagnostics.AddAttributeError(teamPath.AtName("classified_project_ids"), "Mixpanel classified-data access drift", fmt.Sprintf("Expected classified project IDs %v, found %v.", classified, team.ClassifiedProjectIDs))
+		if !want.ClassifiedProjectIDs.IsNull() && !maps.Equal(classified, actualClassified) {
+			resp.Diagnostics.AddAttributeError(teamPath.AtName("classified_project_ids"), "Mixpanel classified-data access drift", fmt.Sprintf("Expected classified project IDs %v, found %v.", classified, actualClassified))
 		}
 		verified[name] = team.ID
 	}
@@ -171,4 +201,22 @@ func (d *TeamPermissionsDataSource) Read(ctx context.Context, req datasource.Rea
 	}
 	data.TeamIDs = ids
 	resp.Diagnostics.Append(resp.State.Set(ctx, &data)...)
+}
+
+func projectInScope(id int64, scope map[int64]struct{}) bool {
+	_, included := scope[id]
+	return scope == nil || included
+}
+
+func permissionsInProjectScope[T any](permissions map[int64]T, scope map[int64]struct{}) map[int64]T {
+	if scope == nil {
+		return permissions
+	}
+	filtered := make(map[int64]T, len(scope))
+	for id := range scope {
+		if permission, exists := permissions[id]; exists {
+			filtered[id] = permission
+		}
+	}
+	return filtered
 }
